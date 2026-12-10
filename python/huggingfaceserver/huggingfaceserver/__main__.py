@@ -44,6 +44,7 @@ from .vllm.utils import (
     maybe_add_vllm_cli_parser,
     vllm_available,
 )
+from .vllm.engine_health import DEFAULT_VLLM_HEALTH_CHECK_TIMEOUT_SECONDS
 
 
 def list_of_strings(arg):
@@ -163,6 +164,17 @@ output_format_group.add_argument(
 parser.add_argument(
     "--disable_log_requests", action="store_true", help="Disable logging requests"
 )
+parser.add_argument(
+    "--vllm_health_check_timeout",
+    "--vllm-health-check-timeout",
+    dest="vllm_health_check_timeout",
+    type=float,
+    default=DEFAULT_VLLM_HEALTH_CHECK_TIMEOUT_SECONDS,
+    help=(
+        "Timeout in seconds for a vLLM engine health check. "
+        "Kubernetes probe timeoutSeconds must exceed this value."
+    ),
+)
 
 # The initial_args are required to determine whether the vLLM backend is enabled.
 initial_args, _ = parser.parse_known_args()
@@ -228,13 +240,26 @@ def load_model():
         raise RuntimeError("Backend is set to 'vllm' but vLLM is not available")
 
     if is_vllm_backend_enabled(args, model_id_or_path):
+        from vllm.entrypoints.serve.utils.request_logger import (
+            RequestLogger as VLLMRequestLogger,
+        )
         from .vllm.vllm_model import VLLMModel
 
         args.model = args.model_id or args.model_dir
         args.revision = args.model_revision
         if args.served_model_name is not None:
             args.model_name = args.served_model_name[0]
-        model = VLLMModel(args.model_name, args, request_logger=request_logger)
+        # vLLM's serving classes call methods (e.g. log_request_body, log_outputs) that the
+        # trimmed-down KServe RequestLogger does not implement, so they need vLLM's own.
+        model = VLLMModel(
+            args.model_name,
+            args,
+            request_logger=(
+                None
+                if args.disable_log_requests
+                else VLLMRequestLogger(max_log_len=args.max_log_len)
+            ),
+        )
 
     else:
         kwargs = vars(args)

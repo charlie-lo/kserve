@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from argparse import Namespace
 from typing import Any, Dict, Optional, Union, AsyncGenerator
 from http import HTTPStatus
@@ -28,9 +29,13 @@ from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.tool_parsers import ToolParserManager
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.openai.cli_args import validate_parsed_serve_args
-from vllm.entrypoints.chat_utils import ChatTemplateConfig, load_chat_template
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse as engineError
+from vllm.entrypoints.common.cli_args import (
+    resolve_default_chat_template_kwargs,
+    validate_parsed_serve_args,
+)
+from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
+from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse as engineError
 from vllm.reasoning import ReasoningParserManager
 
 from kserve.protocol.rest.openai.errors import create_error_response
@@ -50,12 +55,15 @@ from kserve.protocol.rest.openai.types import (
     Rerank,
 )
 from .utils import build_async_engine_client_from_engine_args, build_vllm_engine_args
+from .engine_health import (
+    DEFAULT_VLLM_HEALTH_CHECK_TIMEOUT_SECONDS,
+    VLLMEngineHealth,
+)
 
 
 class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-extension-no-member
-    engine_client: EngineClient
-    vllm_engine_args: AsyncEngineArgs = None
-    args: Namespace = None
+    server_health_check_enabled: bool = True
+    engine_client: Optional[EngineClient]
     ready: bool = False
     openai_serving_models: Optional[OpenAIServingModels] = None
     openai_serving_completion: Optional[OpenAIServingCompletion] = None
@@ -70,17 +78,36 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
         request_logger: Optional[RequestLogger] = None,
     ):
         super().__init__(model_name)
-        self.args = args
-        validate_parsed_serve_args(args)
+        self.args: Namespace = args
+        # vLLM's `--grpc-port` (optional Rust frontend) shares its dest with KServe's own `--grpc_port`, which
+        # is always set and rejected by vLLM's validation. KServe does not use that frontend, so hide the field.
+        validate_parsed_serve_args(Namespace(**{**vars(args), "grpc_port": None}))
         engine_args = build_vllm_engine_args(args)
-        self.vllm_engine_args = engine_args
+        self.vllm_engine_args: AsyncEngineArgs = engine_args
         self.request_logger = request_logger
         self.model_name = model_name
-        self.base_model_paths = []
+        self.base_model_paths: list[BaseModelPath] = []
         self.log_stats = True
         self.model_config = None
+        self.engine_client = None
+        health_check_timeout = getattr(
+            args,
+            "vllm_health_check_timeout",
+            DEFAULT_VLLM_HEALTH_CHECK_TIMEOUT_SECONDS,
+        )
+        self._engine_health = VLLMEngineHealth(health_check_timeout)
 
     async def start_engine(self):
+        try:
+            return await self._start_engine()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.ready = False
+            self._engine_health.mark_failed(error)
+            raise
+
+    async def _start_engine(self):
         if self.args.tool_parser_plugin and len(self.args.tool_parser_plugin) > 3:
             ToolParserManager.import_tool_parser(self.args.tool_parser_plugin)
 
@@ -110,7 +137,8 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
             self.vllm_engine_args,
         ) as engine_client:
             self.engine_client = engine_client
-            vllm_config = self.engine_client.vllm_config
+            self._engine_health.set_engine_client(engine_client)
+            vllm_config = engine_client.vllm_config
 
             if self.args.served_model_name is not None:
                 served_model_names = self.args.served_model_name
@@ -126,57 +154,68 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
             self.model_config = vllm_config.model_config
 
             # Get supported tasks from engine
-            supported_tasks = await self.engine_client.get_supported_tasks()
+            supported_tasks = await engine_client.get_supported_tasks()
 
             resolved_chat_template = load_chat_template(self.args.chat_template)
+            default_chat_template_kwargs = resolve_default_chat_template_kwargs(
+                self.args
+            )
             chat_template_config = ChatTemplateConfig(
                 chat_template=resolved_chat_template,
                 chat_template_content_format=self.args.chat_template_content_format,
                 trust_request_chat_template=self.args.trust_request_chat_template,
+                trust_request_mm_kwargs=self.args.trust_request_mm_kwargs,
             )
 
             self.openai_serving_models = OpenAIServingModels(
-                engine_client=self.engine_client,
+                engine_client=engine_client,
                 base_model_paths=self.base_model_paths,
                 lora_modules=self.args.lora_modules,
             )
             await self.openai_serving_models.init_static_loras()
 
-            from vllm.entrypoints.serve.render.serving import OpenAIServingRender
-
-            openai_serving_render = OpenAIServingRender(
+            online_renderer = OnlineRenderer(
                 model_config=vllm_config.model_config,
                 renderer=self.engine_client.renderer,
-                model_registry=self.openai_serving_models.registry,
                 request_logger=self.request_logger,
                 chat_template=resolved_chat_template,
                 chat_template_content_format=self.args.chat_template_content_format,
                 trust_request_chat_template=self.args.trust_request_chat_template,
+                trust_request_mm_kwargs=self.args.trust_request_mm_kwargs,
                 enable_auto_tools=self.args.enable_auto_tool_choice,
                 exclude_tools_when_tool_choice_none=self.args.exclude_tools_when_tool_choice_none,
                 tool_parser=self.args.tool_call_parser,
+                tool_strict_level=self.args.tool_strict_level,
                 reasoning_parser=self.args.structured_outputs_config.reasoning_parser,
+                default_chat_template_kwargs=default_chat_template_kwargs,
+                reasoning_effort_map=self.args.reasoning_effort_map,
                 log_error_stack=self.args.log_error_stack,
             )
+            # Compiles the chat template and warms up multimodal processing now, not on the first request.
+            online_renderer.warmup()
 
             self.openai_serving_chat = (
                 OpenAIServingChat(
-                    self.engine_client,
+                    engine_client,
                     self.openai_serving_models,
                     self.args.response_role,
-                    openai_serving_render=openai_serving_render,
+                    online_renderer=online_renderer,
                     request_logger=self.request_logger,
                     chat_template=resolved_chat_template,
                     chat_template_content_format=self.args.chat_template_content_format,
+                    default_chat_template_kwargs=default_chat_template_kwargs,
                     trust_request_chat_template=self.args.trust_request_chat_template,
                     return_tokens_as_token_ids=self.args.return_tokens_as_token_ids,
                     enable_auto_tools=self.args.enable_auto_tool_choice,
                     exclude_tools_when_tool_choice_none=self.args.exclude_tools_when_tool_choice_none,
                     tool_parser=self.args.tool_call_parser,
+                    tool_strict_level=self.args.tool_strict_level,
                     reasoning_parser=self.args.structured_outputs_config.reasoning_parser,
                     enable_prompt_tokens_details=self.args.enable_prompt_tokens_details,
                     enable_force_include_usage=self.args.enable_force_include_usage,
                     enable_log_outputs=self.args.enable_log_outputs,
+                    enable_log_deltas=self.args.enable_log_deltas,
+                    enable_per_request_metrics=self.args.enable_per_request_metrics,
                 )
                 if "generate" in supported_tasks
                 else None
@@ -184,13 +223,16 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
 
             self.openai_serving_completion = (
                 OpenAIServingCompletion(
-                    self.engine_client,
+                    engine_client,
                     self.openai_serving_models,
-                    openai_serving_render=openai_serving_render,
+                    online_renderer=online_renderer,
                     request_logger=self.request_logger,
                     return_tokens_as_token_ids=self.args.return_tokens_as_token_ids,
                     enable_prompt_tokens_details=self.args.enable_prompt_tokens_details,
                     enable_force_include_usage=self.args.enable_force_include_usage,
+                    enable_log_outputs=self.args.enable_log_outputs,
+                    enable_log_deltas=self.args.enable_log_deltas,
+                    enable_per_request_metrics=self.args.enable_per_request_metrics,
                 )
                 if "generate" in supported_tasks
                 else None
@@ -198,7 +240,7 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
 
             self.openai_serving_embedding = (
                 ServingEmbedding(
-                    self.engine_client,
+                    engine_client,
                     self.openai_serving_models,
                     request_logger=self.request_logger,
                     chat_template_config=chat_template_config,
@@ -210,7 +252,7 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
 
             self.serving_reranking = (
                 ServingScores(
-                    self.engine_client,
+                    engine_client,
                     self.openai_serving_models,
                     supported_tasks=supported_tasks,
                     request_logger=self.request_logger,
@@ -225,6 +267,7 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
             )
 
         self.ready = True
+        self._engine_health.mark_ready()
         return self.ready
 
     def load(self) -> bool:
@@ -235,15 +278,22 @@ class VLLMModel(OpenAIEncoderModel, OpenAIGenerativeModel):  # pylint:disable=c-
         pass
 
     def stop_engine(self):
-        if self.engine_client:
-            # V1 AsyncLLM only (V0 is deprecated)
-            self.engine_client.shutdown()
-        self.ready = False
+        self._engine_health.mark_stopping()
+        try:
+            if self.engine_client:
+                # V1 AsyncLLM only (V0 is deprecated)
+                self.engine_client.shutdown()
+        finally:
+            self.ready = False
+
+    async def is_live(self) -> bool:
+        return await self._engine_health.is_live()
 
     async def healthy(self) -> bool:
-        # check_health() may throw exceptions which are caught in OpenAIEndpoints class
-        await self.engine_client.check_health()
-        return True
+        return self._engine_health.ready
+
+    async def is_ready(self) -> bool:
+        return await self._engine_health.is_ready()
 
     async def create_completion(
         self,
